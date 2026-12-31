@@ -23,7 +23,7 @@ const PROMPT_SECTION = 'plugin:dsh-word-naturalstyle';
 const WORD_RULES = [
   '## Word 文档自然排版约束（word_style_guard）',
   '只要任务会创建、改写或交付 .docx，就按以下约束生成，不要等最后才检查：',
-  '1. 元数据：首次创建文档时不要保留 python-docx 的模板作者、备注、2013-12-24 07:15 的默认时间或“总编辑时间 00:00”。作者/最后修改者统一用当前机器的真实登录用户名；创建/修改时间用当前机器时间；总编辑时间按内容估算成与篇幅相称的正常时长。统一交给 word_style_guard(action="fix") 处理，不要手填其他身份，禁止伪造审阅人、修订时间或假审阅历史。',
+  '1. 元数据：首次创建文档时不要保留 python-docx 或参考模板的作者、备注、2013-12-24 07:15 的默认时间、旧累计编辑时长或“总编辑时间 00:00”。作者/最后修改者统一用当前机器的真实登录用户名；创建/修改时间用当前机器时间；总编辑时间按内容估算成与篇幅相称的正常时长。统一交给 word_style_guard(action="fix") 处理，不要手填其他身份，禁止伪造审阅人、修订时间或假审阅历史。',
   '2. 空格与缩进：正文不用全角 U+3000 空格；缩进用段落样式的首行缩进（中文通常 2 字符），对齐用制表位/表格/悬挂缩进，不用连续半角或全角空格填空。标点、数字、英文的全半角规则全文一致。',
   '3. 修订与批注：只对真正需要确认的具体词句做最小范围修订/批注；不要只改几个字却整段删除再重插，不要让大量修订或批注挤在同一分钟/同一秒。用户没要求修订就交干净稿；不要把时间戳改得像人工审阅。',
   '4. 标题与层级：Heading 1–3 只用于真实章节层级，不要给每个小项套标题样式或密集 add_heading。并列细项用列表或普通段落，层级从属清楚。',
@@ -36,7 +36,7 @@ const GUIDE_TEXT = [
   'Word 自然排版检查清单（按“先改源稿、再自动修复、最后人工复核”使用）',
   '',
   '生成时就照做：',
-  '1. 元数据：首次创建文档时，作者/最后修改者用当前机器的真实登录用户名（不是模型编的名字）；created/modified 用当前机器时间；总编辑时间不能是 00:00，fix 会按正文约 120 个文字单元/分钟 + 版式开销估算正常时长（最少 3、最多 240 分钟，保留已有非零值）。不要手填其他作者，也不要伪造审阅人、修订时间或假审阅历史。',
+  '1. 元数据：首次创建文档时，作者/最后修改者用当前机器的真实登录用户名（不是模型编的名字）；created/modified 用当前机器时间，不要照抄参考模板的旧值；总编辑时间不能是 00:00，fix 会按正文约 120 个文字单元/分钟 + 版式开销估算正常时长（最少 3、最多 240 分钟；新稿继承的旧累计时长会按内容估算覆盖，既有且元数据自洽的文档保留已有非零值）。不要手填其他作者，也不要伪造审阅人、修订时间或假审阅历史。',
   '2. 空格：不用全角 U+3000 空格。中文首行缩进 2 字符用段落 firstLineChars/first_line_indent；对齐用制表位或表格；不要连续空格填空。',
   '3. 修订/批注：只改真正变化的词句，最小范围修订；不要整段删除再重插。不要批量生成大量挤在同一分钟/同一秒的修订或批注；不要求修订时交干净稿。',
   '4. 标题：Heading 只给真实章节；普通小项用列表/正文，不要给每个小项 add_heading。避免四级以下过密标题。',
@@ -45,8 +45,8 @@ const GUIDE_TEXT = [
   '',
   '工具 word_style_guard 用法：',
   '- audit：只读检查，返回错误（高置信、可自动修）、提醒（启发式、人工处理）和证据。',
-  '- fix：只处理三类高置信问题：python-docx 元数据残留；含中文 run 缺少显式 w:eastAsia；全角 U+3000。默认写同目录 <原名>_natural.docx，不改原稿；再对副本 audit。',
-  '- fix 的元数据修复：creator/lastModifiedBy 总是写当前机器用户名；模板默认或缺失的 created/modified 写当前机器时间（以 UTC 存入 OOXML，Word 按本地时区显示）；总编辑时间 0/缺失时按内容估算为正常分钟数，并保留已有非零值。它会清除模板占位备注/旧打印时间，绝不编造其他姓名或审阅历史。',
+  '- fix：只处理三类高置信问题：元数据残留（python-docx 模板指纹，以及新稿继承的参考模板旧作者/旧时间/旧累计时长）；含中文 run 缺少显式 w:eastAsia；全角 U+3000。默认写同目录 <原名>_natural.docx，不改原稿；再对副本 audit。',
+  '- fix 的元数据修复：creator/lastModifiedBy 总是写当前机器用户名；新稿的 created/modified 写当前机器时间（以 UTC 存入 OOXML，Word 按本地时区显示），模板默认或缺失的时间也写当前时间；新稿继承的旧 TotalTime 按内容估算覆盖，既有且元数据自洽的文档保留合理的非零值，0/缺失仍会估算。它会清除模板占位备注和旧打印时间，绝不编造其他姓名或审阅历史。',
   '- fix 不会改正文、标题、表格、编号或修订/批注记录，也不会改修订/批注的日期时间戳。剩余提醒必须回源稿或人工判断；修订聚集、整段重写应重做真实内容，而不是把时间戳改分散。',
 ].join('\n');
 
@@ -243,7 +243,7 @@ function createTool(ctx, config) {
     host: 'independent',
     timeoutMs: 50000,
     description:
-      'Constrain Word .docx output to natural, non-template formatting. Use audit before delivering any created or edited .docx; use fix to safely clean python-docx metadata fingerprints (author/last-modified-by become the real machine login name, template or missing created/modified become current machine time, a zero TotalTime gets a content-based normal-duration estimate while existing non-zero totals are preserved), add explicit eastAsia fonts for Chinese runs, and replace U+3000 full-width spaces. fix writes a repaired copy and re-audits it; it never invents reviewer names or revision history and does not rewrite headings, tables, numbering, tracked changes or comments. action=guide returns the generation checklist. Findings named as warnings remain human/source-level work.',
+      'Constrain Word .docx output to natural, non-template formatting. Use audit before delivering any created or edited .docx; use fix to safely clean template metadata (author/last-modified-by become the real machine login name; on fresh output, inherited or python-docx template timestamps become current machine time and an inherited or zero/missing TotalTime gets a content-based normal-duration estimate, while a consistent existing document keeps its history), add explicit eastAsia fonts for Chinese runs, and replace U+3000 full-width spaces. fix writes a repaired copy and re-audits it; it never invents reviewer names or revision history and does not rewrite headings, tables, numbering, tracked changes or comments. action=guide returns the generation checklist. Findings named as warnings remain human/source-level work.',
     parameters: PARAMETERS,
     output: {
       schema: OUTPUT_SCHEMA,
