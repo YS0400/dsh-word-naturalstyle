@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-word-naturalstyle
+      name: dsh-word-naturalstyle
+      config:
+        eastAsiaFont: 宋体
+        blockOnErrors: true
