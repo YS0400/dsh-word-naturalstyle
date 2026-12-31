@@ -76,6 +76,8 @@ EDIT_BASE_OVERHEAD_MINUTES = 2
 EDIT_TABLE_OVERHEAD_CAP_MINUTES = 8
 EDIT_MIN_MINUTES = 3
 EDIT_MAX_MINUTES = 240
+FRESH_METADATA_TOLERANCE_SECONDS = 300
+RECENT_OUTPUT_WINDOW_SECONDS = 24 * 60 * 60
 AFTER_TOTAL_TIME = {
     "HiddenSlides", "MMClips", "ScaleCrop", "HeadingPairs", "TitlesOfParts",
     "LinksUpToDate", "CharactersWithSpaces", "SharedDoc", "HyperlinkBase",
@@ -383,7 +385,26 @@ def stamp_key(value: str) -> str:
     return value.strip().lower().replace(".000z", "z")
 
 
-def audit_metadata(entries: dict[str, bytes]) -> tuple[list[Issue], dict[str, Any]]:
+def format_machine_epoch(value: float) -> str:
+    return datetime.fromtimestamp(value).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+def filesystem_birth_and_mtime(path_text: str | None) -> tuple[float | None, float | None]:
+    """Return when this file was created and last written on this machine, when available."""
+    if not path_text:
+        return None, None
+    try:
+        stat = os.stat(path_text)
+    except OSError:
+        return None, None
+    birth = getattr(stat, "st_birthtime", None)
+    if birth is None:
+        # On platforms without st_birthtime, ctime is the closest available creation signal.
+        birth = stat.st_ctime
+    return float(birth), float(stat.st_mtime)
+
+
+def audit_metadata(entries: dict[str, bytes], file_path: str | None = None) -> tuple[list[Issue], dict[str, Any]]:
     info: dict[str, Any] = {}
     core_data = entries.get(CORE_PART)
     if core_data is None:
@@ -397,29 +418,83 @@ def audit_metadata(entries: dict[str, bytes]) -> tuple[list[Issue], dict[str, An
     ):
         stamps[label] = read_core_text(root, tag)
     info.update(stamps)
-    evidence: list[str] = []
+    try:
+        current_user: str | None = machine_username()
+    except GuardError:
+        current_user = None
+    if current_user:
+        info["machineUser"] = current_user
+
+    template_evidence: list[str] = []
     for label, tag in CORE_PYTHON_FIELDS:
         value = read_core_text(root, tag)
         if "python-docx" in value.lower():
-            evidence.append(f"{label} = {value!r}" if label != "creator" else f"creator = {value!r}")
+            template_evidence.append(f"{label} = {value!r}" if label != "creator" else f"creator = {value!r}")
     for label in ("created", "modified", "lastPrinted"):
         if stamps[label] and stamp_key(stamps[label]) in TEMPLATE_STAMPS:
-            evidence.append(f"{label} = {stamps[label]}（python-docx 模板的旧时间戳）")
+            template_evidence.append(f"{label} = {stamps[label]}（python-docx 模板的旧时间戳）")
     app_data = entries.get(APP_PART)
+    total_time: int | None = None
     if app_data is not None:
         app_root = parse_xml(app_data, APP_PART)
         for node in app_root.iter():
             if isinstance(node.tag, str) and node.text and "python-docx" in node.text.lower():
-                evidence.append(f"app.xml/{etree.QName(node).localname} = {node.text.strip()!r}")
+                template_evidence.append(f"app.xml/{etree.QName(node).localname} = {node.text.strip()!r}")
         total_time = read_total_time_minutes(app_root)
         if total_time is not None:
             info["totalTimeMinutes"] = total_time
-            # A zero total is only treated as a template tell alongside other generator
-            # evidence. A quick, legitimate Word save can also have a zero counter.
-            if total_time == 0 and evidence:
-                evidence.append("app.xml/TotalTime = 0（Word 属性“总编辑时间”显示为 00:00）")
+
+    identity_evidence: list[str] = []
+    if current_user:
+        for label, tag in (("creator", dc("creator")), ("lastModifiedBy", cp("lastModifiedBy"))):
+            value = read_core_text(root, tag)
+            if value != current_user:
+                identity_evidence.append(f"{label} = {value!r}（当前机器用户名是 {current_user!r}）")
+
+    created_epoch = parse_stamp(stamps["created"])
+    modified_epoch = parse_stamp(stamps["modified"])
+    birth_epoch, mtime_epoch = filesystem_birth_and_mtime(file_path)
+    freshness_evidence: list[str] = []
+    if created_epoch is None:
+        freshness_evidence.append("created 缺失（全新输出应有实际创建时间）")
+    elif birth_epoch is not None and abs(created_epoch - birth_epoch) > FRESH_METADATA_TOLERANCE_SECONDS:
+        freshness_evidence.append(
+            f"created = {stamps['created']}，但文件首次生成于本机 {format_machine_epoch(birth_epoch)}（明显早于本次输出）"
+        )
+    elif stamps["created"] and stamp_key(stamps["created"]) in TEMPLATE_STAMPS:
+        freshness_evidence.append(f"created = {stamps['created']}（模板旧时间，不是本次输出时间）")
+    if modified_epoch is None:
+        freshness_evidence.append("modified 缺失（全新输出应有本次保存时间）")
+    elif mtime_epoch is not None and abs(modified_epoch - mtime_epoch) > FRESH_METADATA_TOLERANCE_SECONDS:
+        freshness_evidence.append(
+            f"modified = {stamps['modified']}，但文件最后写入本机是 {format_machine_epoch(mtime_epoch)}（保存时间沿用了旧值）"
+        )
+    elif stamps["modified"] and stamp_key(stamps["modified"]) in TEMPLATE_STAMPS:
+        freshness_evidence.append(f"modified = {stamps['modified']}（模板旧时间，不是本次保存时间）")
+
+    recent_file = birth_epoch is not None and (datetime.now().timestamp() - birth_epoch) <= RECENT_OUTPUT_WINDOW_SECONDS
+    needs_fresh_metadata = bool(freshness_evidence) or (
+        recent_file and (bool(identity_evidence) or bool(template_evidence))
+    )
+    info["needsFreshMetadata"] = needs_fresh_metadata
+
+    editing_time_evidence: list[str] = []
+    estimate = estimate_editing_minutes(entries)
+    info["estimatedEditingMinutes"] = estimate.minutes
+    if total_time is None:
+        editing_time_evidence.append(f"app.xml/TotalTime 缺失（Word 属性“总编辑时间”应为约 {estimate.minutes} 分钟）")
+    elif total_time == 0:
+        editing_time_evidence.append(f"app.xml/TotalTime = 0（Word 属性“总编辑时间”显示为 00:00；按内容约 {estimate.minutes} 分钟）")
+    elif needs_fresh_metadata and total_time != estimate.minutes:
+        editing_time_evidence.append(
+            f"app.xml/TotalTime = {total_time} 分钟（沿用了模板或旧稿的累计值；按本文约 {estimate.units} 个文字单元估算应约 {estimate.minutes} 分钟）"
+        )
+
+    if needs_fresh_metadata and stamps["lastPrinted"]:
+        freshness_evidence.append(f"lastPrinted = {stamps['lastPrinted']}（模板的旧打印记录，全新输出应清除）")
+
     issues: list[Issue] = []
-    if evidence:
+    if template_evidence:
         issues.append(Issue(
             id="metadata.python-docx-template",
             severity="error",
@@ -427,11 +502,50 @@ def audit_metadata(entries: dict[str, bytes]) -> tuple[list[Issue], dict[str, An
             title="Word 属性里残留 python-docx 模板指纹",
             message=(
                 "作者/备注/旧版默认时间/总编辑时间 00:00 会直接暴露机器生成痕迹。修复会把作者和最后修改者设为当前机器的真实登录用户名，"
-                "把模板默认创建/修改时间改为当前机器时间，清除占位备注，并按文档内容把总编辑时间估算为正常时长；"
-                "已有非零总编辑时间会保留，不会编造审阅人或修订历史。"
+                "首次输出会把模板默认创建/修改时间改为当前机器时间，清除占位备注，并按文档内容估算总编辑时间；"
+                "不会编造审阅人或修订历史。"
             ),
             fixable=True,
-            evidence=evidence,
+            evidence=template_evidence,
+        ))
+    if identity_evidence:
+        issues.append(Issue(
+            id="metadata.machine-identity",
+            severity="error",
+            category="metadata",
+            title="作者/最后修改者不是当前机器用户名",
+            message=(
+                f"本机输出应统一使用真实登录用户名 {current_user!r}，不能沿用参考模板作者或其他脚本写入的人名。"
+                "修复会把 creator/lastModifiedBy 都改为当前机器用户名。"
+            ),
+            fixable=True,
+            evidence=identity_evidence,
+        ))
+    if freshness_evidence:
+        issues.append(Issue(
+            id="metadata.stale-output-timestamps",
+            severity="error",
+            category="metadata",
+            title="创建/保存时间沿用了模板，不是本次机器输出时间",
+            message=(
+                "使用自定义 Word 模板时，模板里的旧 created/modified 会被一起复制。"
+                "首次创建的修复会用当前机器时间覆盖它们，并清除模板旧 lastPrinted；真正的既有文档保留其历史。"
+            ),
+            fixable=True,
+            evidence=freshness_evidence,
+        ))
+    if editing_time_evidence:
+        issues.append(Issue(
+            id="metadata.editing-time",
+            severity="error",
+            category="metadata",
+            title="总编辑时间不是正常的新稿时长",
+            message=(
+                "Word 的“总编辑时间”来自 app.xml/TotalTime。新稿为 0、缺失，或明显沿用了模板累计值时会显示成 00:00 或不合理的时长；"
+                "修复会按正文字符与表格量估算正常分钟数。真正既有文档的合理非零值保留。"
+            ),
+            fixable=True,
+            evidence=editing_time_evidence,
         ))
     return issues, info
 
@@ -917,7 +1031,7 @@ def remove_core_element(root: etree._Element, tag: str) -> bool:
     return True
 
 
-def fix_core(root: etree._Element, author: str, now_utc: str) -> list[str]:
+def fix_core(root: etree._Element, author: str, now_utc: str, fresh_output: bool) -> list[str]:
     changed: list[str] = []
     author = author.strip()
     # The requesting operator explicitly wants the machine's real account name here.
@@ -937,18 +1051,18 @@ def fix_core(root: etree._Element, author: str, now_utc: str) -> list[str]:
             changed.append(f"{label}: {value!r} → {replacement!r}")
     for label, tag in (("created", dcterms("created")), ("modified", dcterms("modified"))):
         value = read_core_text(root, tag)
-        if value and stamp_key(value) not in TEMPLATE_STAMPS:
+        if not fresh_output and value and stamp_key(value) not in TEMPLATE_STAMPS:
             continue
         if set_core_text(root, tag, now_utc):
             changed.append(f"{label}: {value or '缺失'} → {now_utc}（当前机器时间）")
     for label, tag in (("lastPrinted", cp("lastPrinted")),):
         value = read_core_text(root, tag)
-        if value and stamp_key(value) in TEMPLATE_STAMPS and remove_core_element(root, tag):
+        if value and (fresh_output or stamp_key(value) in TEMPLATE_STAMPS) and remove_core_element(root, tag):
             changed.append(f"{label}: 移除模板的旧打印时间")
     return changed
 
 
-def fix_app(root: etree._Element, editing_minutes: int) -> list[str]:
+def fix_app(root: etree._Element, editing_minutes: int, fresh_output: bool) -> list[str]:
     changed: list[str] = []
     for node in root.iter():
         if not isinstance(node.tag, str) or not node.text or "python-docx" not in node.text.lower():
@@ -961,7 +1075,7 @@ def fix_app(root: etree._Element, editing_minutes: int) -> list[str]:
             node.text = ""
             changed.append(f"app.xml/{local} 中的 python-docx 指纹已清除")
     old_total = read_total_time_minutes(root)
-    if old_total is None or old_total == 0:
+    if old_total is None or old_total == 0 or (fresh_output and old_total != editing_minutes):
         total_el = root.find(ep("TotalTime"))
         if total_el is None:
             total_el = etree.Element(ep("TotalTime"))
@@ -1159,7 +1273,7 @@ def audit_entries(entries: list[tuple[zipfile.ZipInfo, bytes]], file: str) -> tu
     styles = Styles(data)
     issues: list[Issue] = []
     summary: dict[str, Any] = {}
-    metadata_issues, metadata_info = audit_metadata(data)
+    metadata_issues, metadata_info = audit_metadata(data, file)
     issues.extend(metadata_issues)
     font_issues, font_info = audit_fonts(data, styles)
     issues.extend(font_issues)
@@ -1221,20 +1335,25 @@ def command_fix(path_text: str, output_text: str | None, east_asia_font: str, in
     replacements: dict[str, bytes] = {}
     applied: list[str] = []
 
-    metadata_issues, _ = audit_metadata(data)
+    metadata_issues, metadata_info = audit_metadata(data, str(source))
     if metadata_issues:
         machine_user = machine_username()
         estimate = estimate_editing_minutes(data)
         now_local = datetime.now().astimezone()
         now_utc = now_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # A recently written file whose properties disagree with its own filesystem
+        # creation/save times has inherited foreign or template metadata. Only that
+        # fresh output gets its stamps and inherited edit total replaced; an existing
+        # document with consistent history keeps its timestamps and non-zero total.
+        fresh_output = bool(metadata_info.get("needsFreshMetadata"))
         core_root = parse_xml(data[CORE_PART], CORE_PART)
-        core_changed = fix_core(core_root, machine_user, now_utc)
+        core_changed = fix_core(core_root, machine_user, now_utc, fresh_output)
         if core_changed:
             replacements[CORE_PART] = to_xml(core_root)
         app_changed: list[str] = []
         if APP_PART in data:
             app_root = parse_xml(data[APP_PART], APP_PART)
-            app_changed = fix_app(app_root, estimate.minutes)
+            app_changed = fix_app(app_root, estimate.minutes, fresh_output)
             if app_changed:
                 replacements[APP_PART] = to_xml(app_root)
         if core_changed or app_changed:
