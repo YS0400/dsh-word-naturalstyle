@@ -1,0 +1,47 @@
+{
+  "name": "dsh-word-naturalstyle",
+  "version": "1.2.0",
+  "description": "dsh-word-naturalstyle：约束 .docx 生成、审计模板指纹并安全修复可自动处理的问题。",
+  "license": "MIT",
+  "author": "YS0400",
+  "type": "module",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "word",
+    "docx",
+    "office",
+    "formatting"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YS0400/dsh-word-naturalstyle.git"
+  },
+  "homepage": "https://github.com/YS0400/dsh-word-naturalstyle#readme",
+  "bugs": {
+    "url": "https://github.com/YS0400/dsh-word-naturalstyle/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib/word_style_guard.py",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.4.0-rc.2"
+  }
+}
