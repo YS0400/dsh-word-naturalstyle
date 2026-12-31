@@ -1,6 +1,6 @@
 {
   "name": "dsh-word-naturalstyle",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "dsh-word-naturalstyle：约束 .docx 生成、审计模板指纹并安全修复可自动处理的问题。",
   "license": "MIT",
   "author": "YS0400",
