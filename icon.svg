@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">dsh-word-naturalstyle</title>
+  <desc id="desc">A document sheet with varied paragraph lines and one coral line, representing natural Word formatting.</desc>
+  <path d="M10.25 4.75H20.9L27.25 11.1V28.25A2.25 2.25 0 0 1 25 30.5H10.25A2.25 2.25 0 0 1 8 28.25V7A2.25 2.25 0 0 1 10.25 4.75Z" stroke="#258892" stroke-width="2.1" stroke-linejoin="round"/>
+  <path d="M20.9 4.75V9.6A1.5 1.5 0 0 0 22.4 11.1H27.25" stroke="#258892" stroke-width="2.1" stroke-linejoin="round"/>
+  <path d="M12.25 16.25H22.75" stroke="#258892" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M12.25 20.25H19.75" stroke="#258892" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M12.25 24.25H17.25" stroke="#D45F3C" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="22.3" cy="24.25" r="1.35" fill="#D45F3C"/>
+</svg>
