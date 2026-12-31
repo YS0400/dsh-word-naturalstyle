@@ -112,12 +112,13 @@ def make_clean(path: Path) -> None:
     rfonts = normal.element.get_or_add_rPr().get_or_add_rFonts()
     rfonts.set(qn("w:eastAsia"), "宋体")
     props = doc.core_properties
-    props.author = "张三"
-    props.last_modified_by = "张三"
+    props.author = getpass.getuser()
+    props.last_modified_by = getpass.getuser()
     props.comments = ""
     props.title = "采购合同履行说明"
-    props.created = datetime(2026, 12, 30, 1, 0, tzinfo=timezone.utc)
-    props.modified = datetime(2026, 12, 30, 1, 5, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    props.created = now
+    props.modified = now
     doc.add_paragraph("采购合同履行说明")
     doc.add_heading("一、交付安排", level=1)
     doc.add_paragraph("乙方按附件列明的批次送达指定仓库，并在每批送达后提交签收单。")
@@ -172,6 +173,18 @@ def total_time(path: Path) -> int:
 
 def parse_w3(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def rewrite_parts(path: Path, updates: dict[str, object]) -> None:
+    """Apply XML-producing callables to selected ZIP parts, leaving the rest byte-for-byte."""
+    with zipfile.ZipFile(path) as archive:
+        entries = [(info, archive.read(info.filename)) for info in archive.infolist()]
+    with zipfile.ZipFile(path, "w") as archive:
+        for info, data in entries:
+            update = updates.get(info.filename)
+            if update is not None:
+                data = update(data)
+            archive.writestr(info, data)
 
 
 class EngineTests(unittest.TestCase):
@@ -282,7 +295,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(second_fix["output"], "")
         self.assertFalse((output.with_name("bad_fixed_natural.docx")).exists())
 
-    def test_machine_user_overwrites_other_author_and_preserves_existing_total(self) -> None:
+    def test_machine_user_overwrites_other_author_and_replaces_inherited_total(self) -> None:
         fixture = self.root / "bad.docx"
         make_bad(fixture)
         with zipfile.ZipFile(fixture) as archive:
@@ -312,9 +325,101 @@ class EngineTests(unittest.TestCase):
         creator, last_by, _, _ = core_values(output)
         self.assertEqual(creator, getpass.getuser())
         self.assertEqual(last_by, getpass.getuser())
-        self.assertEqual(total_time(output), 37, "an existing non-zero TotalTime is real history and must be kept")
+        self.assertEqual(total_time(output), report["summary"]["totalTimeMinutes"])
+        self.assertNotEqual(total_time(output), 37, "fresh output must not keep the template's inherited edit total")
         with zipfile.ZipFile(output) as archive:
             self.assertNotIn("python-docx", archive.read("docProps/core.xml").decode("utf-8").lower())
+
+    def test_custom_template_metadata_on_fresh_output_is_detected_and_repaired(self) -> None:
+        fixture = self.root / "libreoffice-fresh.docx"
+        make_clean(fixture)
+        old_created = "2007-11-26T09:39:00Z"
+        old_modified = "2026-10-10T15:03:00Z"
+        old_printed = "2026-04-15T09:54:00Z"
+
+        def patch_core(data: bytes) -> bytes:
+            core = etree.fromstring(data)
+            core.find(f"{{{DC}}}creator").text = "殷硕"
+            core.find(f"{{{CP}}}lastModifiedBy").text = "殷硕"
+            core.find(f"{{{DCTERMS}}}created").text = old_created
+            core.find(f"{{{DCTERMS}}}modified").text = old_modified
+            printed = etree.SubElement(core, f"{{{CP}}}lastPrinted")
+            printed.text = old_printed
+            return etree.tostring(core, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+        def patch_app(data: bytes) -> bytes:
+            app = etree.fromstring(data)
+            app.find(f"{{{EP}}}TotalTime").text = "505"
+            app.find(f"{{{EP}}}Application").text = "LibreOfficeDev/26.8.0.3$Windows_X86_64 LibreOffice_project/"
+            return etree.tostring(app, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+        rewrite_parts(fixture, {"docProps/core.xml": patch_core, "docProps/app.xml": patch_app})
+        code, report = run_engine("audit", str(fixture))
+        self.assertEqual(code, 0, report)
+        ids = report_ids(report)
+        self.assertIn("metadata.machine-identity", ids)
+        self.assertIn("metadata.stale-output-timestamps", ids)
+        self.assertIn("metadata.editing-time", ids)
+        self.assertNotIn("metadata.python-docx-template", ids, "this fixture carries no python-docx fingerprint")
+        self.assertEqual(report["summary"]["created"], old_created)
+        self.assertEqual(report["summary"]["modified"], old_modified)
+        self.assertEqual(report["summary"]["totalTimeMinutes"], 505)
+
+        output = self.root / "libreoffice-fresh_fixed.docx"
+        started = datetime.now(timezone.utc)
+        code, fixed = run_engine("fix", str(fixture), "--output", str(output))
+        finished = datetime.now(timezone.utc)
+        self.assertEqual(code, 0, fixed)
+        self.assertEqual(fixed["errors"], 0, fixed)
+        self.assertEqual(fixed["verdict"], "clean", fixed["message"])
+        creator, last_by, created_raw, modified_raw = core_values(output)
+        self.assertEqual(creator, getpass.getuser())
+        self.assertEqual(last_by, getpass.getuser())
+        created = parse_w3(created_raw)
+        modified = parse_w3(modified_raw)
+        self.assertGreaterEqual(created, started - timedelta(seconds=3))
+        self.assertLessEqual(modified, finished + timedelta(seconds=3))
+        self.assertEqual(total_time(output), fixed["summary"]["totalTimeMinutes"])
+        self.assertNotEqual(total_time(output), 505)
+        with zipfile.ZipFile(output) as archive:
+            core = etree.fromstring(archive.read("docProps/core.xml"))
+            app = etree.fromstring(archive.read("docProps/app.xml"))
+        self.assertIsNone(core.find(f"{{{CP}}}lastPrinted"), "old template print history must be cleared on fresh output")
+        self.assertIn("LibreOfficeDev", app.findtext(f"{{{EP}}}Application") or "")
+        code, again = run_engine("audit", str(output))
+        self.assertEqual(code, 0, again)
+        self.assertEqual(again["verdict"], "clean", again["message"])
+
+    def test_existing_document_with_consistent_history_keeps_timestamps_and_total(self) -> None:
+        fixture = self.root / "existing.docx"
+        make_clean(fixture)
+
+        def patch_app(data: bytes) -> bytes:
+            app = etree.fromstring(data)
+            app.find(f"{{{EP}}}TotalTime").text = "37"
+            return etree.tostring(app, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+        def patch_document(data: bytes) -> bytes:
+            root = etree.fromstring(data)
+            for node in root.iter(f"{{{W}}}t"):
+                if node.text and "采购合同履行说明" in node.text:
+                    node.text = "\u3000\u3000" + node.text
+                    break
+            return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+        rewrite_parts(fixture, {"docProps/app.xml": patch_app, "word/document.xml": patch_document})
+        before = core_values(fixture)
+        code, report = run_engine("audit", str(fixture))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report_ids(report), {"spacing.fullwidth-ideographic-space"})
+        self.assertEqual(report["summary"]["totalTimeMinutes"], 37)
+
+        output = self.root / "existing_fixed.docx"
+        code, fixed = run_engine("fix", str(fixture), "--output", str(output))
+        self.assertEqual(code, 0, fixed)
+        self.assertEqual(fixed["errors"], 0, fixed)
+        self.assertEqual(total_time(output), 37, "an existing document's non-zero TotalTime is real history")
+        self.assertEqual(core_values(output), before, "consistent existing timestamps and identity must be preserved")
 
     def test_editing_duration_scales_with_content(self) -> None:
         short_fixture = self.root / "short.docx"
